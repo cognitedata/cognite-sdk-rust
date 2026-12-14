@@ -624,4 +624,24 @@ mod tests {
             .get(format!("{}/raw", scoped.api_client.api_base_url()));
         scoped.api_client.send_request(raw_req).await.unwrap();
     }
+
+    #[tokio::test]
+    async fn invalid_api_version_returns_error_instead_of_panicking() {
+        let base = CogniteClient::new_custom_auth(
+            "https://example.invalid",
+            "proj",
+            AuthHeaderManager::FixedToken("token".to_owned()),
+            "charon-test",
+            None,
+        )
+        .unwrap();
+
+        let scoped = base.with_api_version("bad\nversion");
+        let err = scoped
+            .api_client
+            .get::<serde_json::Value>("ping")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidHeader(_)));
+    }
 }

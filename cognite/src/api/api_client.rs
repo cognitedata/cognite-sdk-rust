@@ -107,12 +107,8 @@ impl ApiClient {
         // We do clone the base URL here, but note that the client is internally
         // cloneable, so we do still share it cross resources, which is important.
         ApiClient {
-            cluster_base_url: self.cluster_base_url.clone(),
-            api_base_url: self.api_base_url.clone(),
-            app_name: self.app_name.clone(),
-            client: self.client.clone(),
             api_version: Some(api_version.to_string()),
-            auth_override: self.auth_override.clone(),
+            ..self.clone()
         }
     }
 
@@ -132,10 +128,7 @@ impl ApiClient {
         ApiClient {
             cluster_base_url: Some(base.trim_end_matches('/').to_string()),
             api_base_url: project_api_base_url(base, project),
-            app_name: self.app_name.clone(),
-            client: self.client.clone(),
-            api_version: self.api_version.clone(),
-            auth_override: self.auth_override.clone(),
+            ..self.clone()
         }
     }
 
@@ -147,12 +140,8 @@ impl ApiClient {
     /// * `auth` - Authentication provider to use for requests made through the returned client.
     pub fn clone_with_auth(&self, auth: AuthHeaderManager) -> ApiClient {
         ApiClient {
-            cluster_base_url: self.cluster_base_url.clone(),
-            api_base_url: self.api_base_url.clone(),
-            app_name: self.app_name.clone(),
-            client: self.client.clone(),
-            api_version: self.api_version.clone(),
             auth_override: Some(auth),
+            ..self.clone()
         }
     }
 

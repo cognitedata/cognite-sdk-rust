@@ -219,13 +219,6 @@ impl<T: ResponseHandler> RequestBuilder<'_, T> {
     /// Send the request. This sets a few core headers, and converts any errors into
     /// [crate::Error]
     pub async fn send(mut self) -> Result<T::Output> {
-        self.inner.extensions().insert(self.client.client().clone());
-        if let Some(auth) = self.client.auth_override() {
-            if self.inner.extensions().get::<AuthOverride>().is_none() {
-                self.inner.extensions().insert(AuthOverride(auth.clone()));
-            }
-        }
-
         self.inner = self
             .inner
             .header(
@@ -238,21 +231,16 @@ impl<T: ResponseHandler> RequestBuilder<'_, T> {
                 HeaderValue::from_str(self.client.app_name()).expect("Invalid app name"),
             );
         if let Some(cdf_version) = self.client.api_version() {
-            self.inner = self.inner.header(
-                "cdf-version",
-                HeaderValue::from_str(cdf_version).expect("Invalid CDF version"),
-            );
+            self.inner = self
+                .inner
+                .header("cdf-version", HeaderValue::from_str(cdf_version)?);
         }
 
-        match self.inner.send().await {
-            Ok(response) => {
-                if response.status().is_success() {
-                    self.output.handle_response(response).await
-                } else {
-                    Err(handle_error(response).await)
-                }
-            }
-            Err(e) => Err(e.into()),
+        let response = self.client.send_request(self.inner).await?;
+        if response.status().is_success() {
+            self.output.handle_response(response).await
+        } else {
+            Err(handle_error(response).await)
         }
     }
 }
