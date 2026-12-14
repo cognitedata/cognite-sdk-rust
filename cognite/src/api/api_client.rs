@@ -1,4 +1,4 @@
-use crate::{CondSend, IntoParams};
+use crate::{AuthHeaderManager, AuthOverride, CondSend, IntoParams};
 use anyhow::anyhow;
 use bytes::Bytes;
 use futures::{TryStream, TryStreamExt};
@@ -8,17 +8,52 @@ use reqwest::Response;
 use reqwest_middleware::ClientWithMiddleware;
 use serde::de::DeserializeOwned;
 use serde::ser::Serialize;
+use std::fmt::Write as _;
 
 use crate::error::{Error, Result};
 
 use super::request_builder::RequestBuilder;
 
+const PROJECTS_PATH_PREFIX: &str = "/api/v1/projects/";
+
+pub(crate) fn encode_path_segment(segment: &str) -> String {
+    if segment == "." {
+        return "%2E".to_string();
+    }
+    if segment == ".." {
+        return "%2E%2E".to_string();
+    }
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if matches!(
+            byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
+        ) {
+            encoded.push(byte as char);
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn project_api_base_url(cluster_base_url: &str, project: &str) -> String {
+    let base = cluster_base_url.trim_end_matches('/');
+    format!(
+        "{base}{PROJECTS_PATH_PREFIX}{}",
+        encode_path_segment(project)
+    )
+}
+
 /// API client, used to query CDF.
+#[derive(Clone)]
 pub struct ApiClient {
+    cluster_base_url: Option<String>,
     api_base_url: String,
     app_name: String,
     client: ClientWithMiddleware,
     api_version: Option<String>,
+    auth_override: Option<AuthHeaderManager>,
 }
 
 impl ApiClient {
@@ -31,10 +66,29 @@ impl ApiClient {
     /// * `client` - Underlying reqwest client.
     pub fn new(api_base_url: &str, app_name: &str, client: ClientWithMiddleware) -> ApiClient {
         ApiClient {
+            cluster_base_url: None,
             api_base_url: String::from(api_base_url),
             app_name: String::from(app_name),
             client,
             api_version: None,
+            auth_override: None,
+        }
+    }
+
+    pub(crate) fn new_for_project(
+        cluster_base_url: &str,
+        project: &str,
+        app_name: &str,
+        client: ClientWithMiddleware,
+    ) -> ApiClient {
+        let base = cluster_base_url.trim_end_matches('/');
+        ApiClient {
+            cluster_base_url: Some(base.to_string()),
+            api_base_url: project_api_base_url(base, project),
+            app_name: String::from(app_name),
+            client,
+            api_version: None,
+            auth_override: None,
         }
     }
 
@@ -48,10 +102,52 @@ impl ApiClient {
         // We do clone the base URL here, but note that the client is internally
         // cloneable, so we do still share it cross resources, which is important.
         ApiClient {
+            cluster_base_url: self.cluster_base_url.clone(),
             api_base_url: self.api_base_url.clone(),
             app_name: self.app_name.clone(),
             client: self.client.clone(),
             api_version: Some(api_version.to_string()),
+            auth_override: self.auth_override.clone(),
+        }
+    }
+
+    /// Create a new api client targeting a different CDF project while sharing
+    /// the underlying HTTP client and middleware.
+    ///
+    /// # Arguments
+    ///
+    /// * `project` - CDF project name. Percent-encoded as a single path segment.
+    pub fn clone_with_project(&self, project: &str) -> ApiClient {
+        let base = self.cluster_base_url.as_deref().unwrap_or_else(|| {
+            self.api_base_url
+                .split_once(PROJECTS_PATH_PREFIX)
+                .map(|(prefix, _)| prefix)
+                .unwrap_or(self.api_base_url.as_str())
+        });
+        ApiClient {
+            cluster_base_url: Some(base.trim_end_matches('/').to_string()),
+            api_base_url: project_api_base_url(base, project),
+            app_name: self.app_name.clone(),
+            client: self.client.clone(),
+            api_version: self.api_version.clone(),
+            auth_override: self.auth_override.clone(),
+        }
+    }
+
+    /// Create a new api client that authenticates requests with `auth` instead
+    /// of the underlying middleware's default authenticator.
+    ///
+    /// # Arguments
+    ///
+    /// * `auth` - Authentication provider to use for requests made through the returned client.
+    pub fn clone_with_auth(&self, auth: AuthHeaderManager) -> ApiClient {
+        ApiClient {
+            cluster_base_url: self.cluster_base_url.clone(),
+            api_base_url: self.api_base_url.clone(),
+            app_name: self.app_name.clone(),
+            client: self.client.clone(),
+            api_version: self.api_version.clone(),
+            auth_override: Some(auth),
         }
     }
 
@@ -351,6 +447,13 @@ impl ApiClient {
         mut request_builder: reqwest_middleware::RequestBuilder,
     ) -> Result<Response> {
         request_builder.extensions().insert(self.client.clone());
+        if let Some(auth) = &self.auth_override {
+            if request_builder.extensions().get::<AuthOverride>().is_none() {
+                request_builder
+                    .extensions()
+                    .insert(AuthOverride(auth.clone()));
+            }
+        }
 
         Ok(request_builder.send().await?)
     }
@@ -375,5 +478,10 @@ impl ApiClient {
     /// cdf-version with this value, if it is set.
     pub fn api_version(&self) -> Option<&str> {
         self.api_version.as_deref()
+    }
+
+    /// Get the per-client authentication override, if set.
+    pub fn auth_override(&self) -> Option<&AuthHeaderManager> {
+        self.auth_override.as_ref()
     }
 }

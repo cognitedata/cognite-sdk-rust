@@ -5,6 +5,8 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::ApiClient;
+use crate::AuthHeaderManager;
+use crate::AuthOverride;
 use crate::CondSend;
 use crate::CondSync;
 use crate::Error;
@@ -139,6 +141,12 @@ impl<'a, T> RequestBuilder<'a, T> {
         self
     }
 
+    /// Override the authentication provider for this request.
+    pub fn with_auth(mut self, auth: AuthHeaderManager) -> Self {
+        self.inner = self.inner.with_extension(AuthOverride(auth));
+        self
+    }
+
     /// Modify the inner request builder.
     pub fn with_inner<
         R: FnOnce(reqwest_middleware::RequestBuilder) -> reqwest_middleware::RequestBuilder,
@@ -212,6 +220,11 @@ impl<T: ResponseHandler> RequestBuilder<'_, T> {
     /// [crate::Error]
     pub async fn send(mut self) -> Result<T::Output> {
         self.inner.extensions().insert(self.client.client().clone());
+        if let Some(auth) = self.client.auth_override() {
+            if self.inner.extensions().get::<AuthOverride>().is_none() {
+                self.inner.extensions().insert(AuthOverride(auth.clone()));
+            }
+        }
 
         self.inner = self
             .inner

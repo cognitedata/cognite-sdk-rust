@@ -161,11 +161,11 @@ impl CogniteClient {
         app_name: &str,
         config: Option<ClientConfig>,
     ) -> Result<Self> {
-        let api_base_path = format!("{}/api/{}/projects/{}", api_base_url, "v1", project_name);
         let client = Self::get_client(config.unwrap_or_default(), auth, None, None)?;
-        let api_client = ApiClient::new(&api_base_path, app_name, client.clone());
+        let api_client =
+            ApiClient::new_for_project(api_base_url, project_name, app_name, client.clone());
 
-        Self::new_internal(api_client)
+        Ok(Self::from_api_client(api_client))
     }
 
     fn get_client(
@@ -214,15 +214,14 @@ impl CogniteClient {
         base_url: String,
         middleware: Option<Vec<Arc<dyn Middleware>>>,
     ) -> Result<Self> {
-        let api_base_path = format!("{}/api/{}/projects/{}", base_url, "v1", project);
         let client = Self::get_client(config, auth, client, middleware)?;
-        let api_client = ApiClient::new(&api_base_path, &app_name, client.clone());
-        Self::new_internal(api_client)
+        let api_client = ApiClient::new_for_project(&base_url, &project, &app_name, client.clone());
+        Ok(Self::from_api_client(api_client))
     }
 
-    fn new_internal(api_client: ApiClient) -> Result<Self> {
+    fn from_api_client(api_client: ApiClient) -> Self {
         let ac = Arc::new(api_client);
-        Ok(CogniteClient {
+        CogniteClient {
             api_client: ac.clone(),
 
             assets: AssetsResource::new(ac.clone()),
@@ -239,7 +238,37 @@ impl CogniteClient {
             sequences: SequencesResource::new(ac.clone()),
             sessions: SessionsResource::new(ac.clone()),
             models: Models::new(ac),
-        })
+        }
+    }
+
+    /// Create a cheap scoped handle targeting a different CDF project while
+    /// sharing the underlying HTTP client, connection pool, and middleware.
+    ///
+    /// # Arguments
+    ///
+    /// * `project` - CDF project name. Percent-encoded as a single path segment.
+    pub fn for_project(&self, project: &str) -> Self {
+        Self::from_api_client(self.api_client.clone_with_project(project))
+    }
+
+    /// Create a cheap scoped handle using a different [`AuthHeaderManager`]
+    /// while sharing the underlying HTTP client, connection pool, and middleware.
+    ///
+    /// # Arguments
+    ///
+    /// * `auth` - Authentication provider for requests made through the returned client.
+    pub fn with_auth(&self, auth: AuthHeaderManager) -> Self {
+        Self::from_api_client(self.api_client.clone_with_auth(auth))
+    }
+
+    /// Create a cheap scoped handle sending `cdf-version: <api_version>` on
+    /// requests while sharing the underlying HTTP client, connection pool, and middleware.
+    ///
+    /// # Arguments
+    ///
+    /// * `api_version` - CDF API version header value, such as `"beta"`.
+    pub fn with_api_version(&self, api_version: &str) -> Self {
+        Self::from_api_client(self.api_client.clone_with_api_version(api_version))
     }
 
     /// Create a new cognite client using provided OIDC credentials.
@@ -259,12 +288,12 @@ impl CogniteClient {
         config: Option<ClientConfig>,
     ) -> Result<Self> {
         let authenticator = Authenticator::new(auth_config);
-        let api_base_path = format!("{}/api/{}/projects/{}", api_base_url, "v1", project_name);
         let auth = AuthHeaderManager::OIDCToken(Arc::new(authenticator));
         let client = Self::get_client(config.unwrap_or_default(), auth, None, None)?;
-        let api_client = ApiClient::new(&api_base_path, app_name, client.clone());
+        let api_client =
+            ApiClient::new_for_project(api_base_url, project_name, app_name, client.clone());
 
-        Self::new_internal(api_client)
+        Ok(Self::from_api_client(api_client))
     }
 
     /// Create a builder with a fluent API for creating a cognite client.
@@ -396,5 +425,201 @@ impl Builder {
             base_url,
             self.custom_middleware,
         )
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::api::api_client::encode_path_segment;
+    use futures::future::join_all;
+    use wiremock::matchers::{header, header_exists, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    #[test]
+    fn encodes_project_path_segments_safely() {
+        assert_eq!(encode_path_segment("acme"), "acme");
+        assert_eq!(encode_path_segment("my-project_1.0~a"), "my-project_1.0~a");
+        assert_eq!(encode_path_segment("a/b"), "a%2Fb");
+        assert_eq!(encode_path_segment("a?b#c%20d e"), "a%3Fb%23c%2520d%20e");
+        assert_eq!(encode_path_segment("."), "%2E");
+        assert_eq!(encode_path_segment(".."), "%2E%2E");
+    }
+
+    #[test]
+    fn trims_trailing_slash_on_base_url_and_encodes_project() {
+        let client = CogniteClient::new_custom_auth(
+            "https://api.cognitedata.com/",
+            "org/proj",
+            AuthHeaderManager::FixedToken("tok".to_owned()),
+            "test-app",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            client.api_client.api_base_url(),
+            "https://api.cognitedata.com/api/v1/projects/org%2Fproj"
+        );
+
+        let scoped = client.for_project("other?proj");
+        assert_eq!(
+            scoped.api_client.api_base_url(),
+            "https://api.cognitedata.com/api/v1/projects/other%3Fproj"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_scoped_clients_isolate_project_auth_and_api_version() {
+        let server = MockServer::start().await;
+
+        let no_header = |name: &'static str| move |req: &Request| !req.headers.contains_key(name);
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/projects/default-proj/ping"))
+            .and(header("authorization", "Bearer default-token"))
+            .and(no_header("auth-ticket"))
+            .and(no_header("cdf-version"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": "default"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/projects/proj-a/ping"))
+            .and(header("auth-ticket", "ticket-a"))
+            .and(no_header("authorization"))
+            .and(header("cdf-version", "beta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": "a"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/projects/proj-b/ping"))
+            .and(header("auth-ticket", "ticket-b"))
+            .and(no_header("authorization"))
+            .and(no_header("cdf-version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": "b"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/projects/proj-c/ping"))
+            .and(header("authorization", "Bearer service-token"))
+            .and(no_header("auth-ticket"))
+            .and(header("cdf-version", "alpha"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": "c"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let base = CogniteClient::new_custom_auth(
+            &format!("{}/", server.uri()),
+            "default-proj",
+            AuthHeaderManager::FixedToken("default-token".to_owned()),
+            "charon-test",
+            None,
+        )
+        .unwrap();
+
+        let client_a = base
+            .for_project("proj-a")
+            .with_auth(AuthHeaderManager::AuthTicket("ticket-a".to_owned()))
+            .with_api_version("beta");
+        let client_b = base
+            .with_auth(AuthHeaderManager::AuthTicket("ticket-b".to_owned()))
+            .for_project("proj-b");
+        let client_c = base
+            .with_api_version("alpha")
+            .for_project("proj-c")
+            .with_auth(AuthHeaderManager::FixedToken("service-token".to_owned()));
+
+        let results: Vec<serde_json::Value> = join_all([
+            base.api_client.get("ping"),
+            client_a.api_client.get("ping"),
+            client_b.api_client.get("ping"),
+            client_c.api_client.get("ping"),
+        ])
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+
+        assert_eq!(results[0]["ok"], "default");
+        assert_eq!(results[1]["ok"], "a");
+        assert_eq!(results[2]["ok"], "b");
+        assert_eq!(results[3]["ok"], "c");
+    }
+
+    #[tokio::test]
+    async fn request_builder_auth_override_and_skip_auth_take_precedence() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/projects/proj/override"))
+            .and(header("auth-ticket", "req-ticket"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/projects/proj/public"))
+            .and(|req: &Request| {
+                !req.headers.contains_key("authorization")
+                    && !req.headers.contains_key("auth-ticket")
+            })
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Also check send_request applies client auth_override
+        Mock::given(method("GET"))
+            .and(path("/api/v1/projects/proj/raw"))
+            .and(header_exists("auth-ticket"))
+            .and(header("auth-ticket", "client-ticket"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let base = CogniteClient::new_custom_auth(
+            &server.uri(),
+            "proj",
+            AuthHeaderManager::FixedToken("default-token".to_owned()),
+            "charon-test",
+            None,
+        )
+        .unwrap();
+
+        let scoped = base.with_auth(AuthHeaderManager::AuthTicket("client-ticket".to_owned()));
+
+        let _: serde_json::Value = scoped
+            .api_client
+            .get_request("override")
+            .with_auth(AuthHeaderManager::AuthTicket("req-ticket".to_owned()))
+            .accept_json()
+            .send()
+            .await
+            .unwrap();
+
+        let _: serde_json::Value = scoped
+            .api_client
+            .get_request("public")
+            .omit_auth_headers()
+            .accept_json()
+            .send()
+            .await
+            .unwrap();
+
+        let raw_req = scoped
+            .api_client
+            .client()
+            .get(format!("{}/raw", scoped.api_client.api_base_url()));
+        scoped.api_client.send_request(raw_req).await.unwrap();
     }
 }
