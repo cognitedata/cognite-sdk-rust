@@ -444,6 +444,8 @@ mod tests {
         assert_eq!(encode_path_segment("a?b#c%20d e"), "a%3Fb%23c%2520d%20e");
         assert_eq!(encode_path_segment("."), "%2E");
         assert_eq!(encode_path_segment(".."), "%2E%2E");
+        assert_eq!(encode_path_segment("a/../b"), "a%2F%2E%2E%2Fb");
+        assert_eq!(encode_path_segment("a/./b"), "a%2F%2E%2Fb");
     }
 
     #[test]

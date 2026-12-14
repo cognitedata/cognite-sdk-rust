@@ -17,21 +17,26 @@ use super::request_builder::RequestBuilder;
 const PROJECTS_PATH_PREFIX: &str = "/api/v1/projects/";
 
 pub(crate) fn encode_path_segment(segment: &str) -> String {
-    if segment == "." {
-        return "%2E".to_string();
-    }
-    if segment == ".." {
-        return "%2E%2E".to_string();
-    }
     let mut encoded = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        if matches!(
-            byte,
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
-        ) {
-            encoded.push(byte as char);
-        } else {
-            let _ = write!(encoded, "%{byte:02X}");
+    for (idx, part) in segment.split('/').enumerate() {
+        if idx > 0 {
+            encoded.push_str("%2F");
+        }
+        match part {
+            "." => encoded.push_str("%2E"),
+            ".." => encoded.push_str("%2E%2E"),
+            _ => {
+                for byte in part.bytes() {
+                    if matches!(
+                        byte,
+                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
+                    ) {
+                        encoded.push(byte as char);
+                    } else {
+                        let _ = write!(encoded, "%{byte:02X}");
+                    }
+                }
+            }
         }
     }
     encoded
