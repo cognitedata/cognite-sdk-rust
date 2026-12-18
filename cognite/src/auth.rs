@@ -21,6 +21,13 @@ struct AuthenticatorFlag;
 /// This indicates whether or not the API call should skip authentication.
 pub struct SkipAuthentication;
 
+#[derive(Clone)]
+/// Per-request authentication override stored in request extensions.
+///
+/// When present on a request, [`AuthenticatorMiddleware`] uses this
+/// [`AuthHeaderManager`] instead of the middleware's default authenticator.
+pub struct AuthOverride(pub AuthHeaderManager);
+
 impl AuthenticatorMiddleware {
     /// Create a new authenticator middleware from an authenticator.
     ///
@@ -54,7 +61,11 @@ impl Middleware for AuthenticatorMiddleware {
             // possible by default.
             // If it isn't in there we assume that it isn't supposed to be there, and skip the whole layer.
             if let Some(client) = extensions.get::<ClientWithMiddleware>() {
-                self.authenticator
+                let authenticator = extensions
+                    .get::<AuthOverride>()
+                    .map(|override_auth| &override_auth.0)
+                    .unwrap_or(&self.authenticator);
+                authenticator
                     .set_headers(req.headers_mut(), client)
                     .await
                     .map_err(|e| reqwest_middleware::Error::Middleware(e.into()))

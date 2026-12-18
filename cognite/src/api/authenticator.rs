@@ -50,6 +50,20 @@ pub enum AuthHeaderManager {
     CustomAsync(Arc<dyn CustomAuthenticator + Send + Sync>),
 }
 
+fn insert_sensitive_header(
+    headers: &mut HeaderMap,
+    name: &'static str,
+    value: &str,
+    error_message: &str,
+) -> Result<(), AuthenticatorError> {
+    let mut header_value = HeaderValue::from_str(value).map_err(|e| {
+        AuthenticatorError::internal_error(error_message.to_string(), Some(e.to_string()))
+    })?;
+    header_value.set_sensitive(true);
+    headers.insert(name, header_value);
+    Ok(())
+}
+
 impl AuthHeaderManager {
     /// Set necessary headers in `headers`. This will sometimes request tokens from
     /// the identity provider.
@@ -66,33 +80,23 @@ impl AuthHeaderManager {
         match self {
             AuthHeaderManager::OIDCToken(a) => {
                 let token = a.get_token(client).await?;
-                let auth_header_value =
-                    HeaderValue::from_str(&format!("Bearer {token}")).map_err(|e| {
-                        AuthenticatorError::internal_error(
-                            "Failed to set authorization bearer token".to_string(),
-                            Some(e.to_string()),
-                        )
-                    })?;
-                headers.insert("Authorization", auth_header_value);
+                insert_sensitive_header(
+                    headers,
+                    "Authorization",
+                    &format!("Bearer {token}"),
+                    "Failed to set authorization bearer token",
+                )?;
             }
             AuthHeaderManager::FixedToken(token) => {
-                let auth_header_value =
-                    HeaderValue::from_str(&format!("Bearer {token}")).map_err(|e| {
-                        AuthenticatorError::internal_error(
-                            "Failed to set authorization bearer token".to_string(),
-                            Some(e.to_string()),
-                        )
-                    })?;
-                headers.insert("Authorization", auth_header_value);
+                insert_sensitive_header(
+                    headers,
+                    "Authorization",
+                    &format!("Bearer {token}"),
+                    "Failed to set authorization bearer token",
+                )?;
             }
             AuthHeaderManager::AuthTicket(t) => {
-                let auth_ticket_header_value = HeaderValue::from_str(t).map_err(|e| {
-                    AuthenticatorError::internal_error(
-                        "Failed to set auth ticket".to_string(),
-                        Some(e.to_string()),
-                    )
-                })?;
-                headers.insert("auth-ticket", auth_ticket_header_value);
+                insert_sensitive_header(headers, "auth-ticket", t, "Failed to set auth ticket")?;
             }
             AuthHeaderManager::Custom(c) => c(headers, client)?,
             AuthHeaderManager::CustomAsync(c) => c.set_headers(headers, client).await?,
@@ -425,5 +429,51 @@ mod tests {
             next.expect("the next refresh never got the lock").unwrap(),
             "token"
         );
+    }
+
+    #[tokio::test]
+    async fn auth_headers_are_marked_sensitive() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"access_token": "oidc-tok", "expires_in": 3600}),
+                ),
+            )
+            .mount(&server)
+            .await;
+
+        let client = reqwest_middleware::ClientBuilder::new(reqwest::Client::new()).build();
+
+        let mut headers = HeaderMap::new();
+        AuthHeaderManager::FixedToken("fixed-tok".to_owned())
+            .set_headers(&mut headers, &client)
+            .await
+            .unwrap();
+        assert!(headers.get("Authorization").unwrap().is_sensitive());
+
+        let mut headers = HeaderMap::new();
+        AuthHeaderManager::AuthTicket("my-ticket".to_owned())
+            .set_headers(&mut headers, &client)
+            .await
+            .unwrap();
+        assert!(headers.get("auth-ticket").unwrap().is_sensitive());
+
+        let mut headers = HeaderMap::new();
+        let oidc = Authenticator::new(AuthenticatorConfig {
+            client_id: "client".to_owned(),
+            secret: "secret".to_owned(),
+            token_url: format!("{}/token", server.uri()),
+            resource: None,
+            audience: None,
+            scopes: None,
+            default_expires_in: None,
+        });
+        AuthHeaderManager::OIDCToken(Arc::new(oidc))
+            .set_headers(&mut headers, &client)
+            .await
+            .unwrap();
+        assert!(headers.get("Authorization").unwrap().is_sensitive());
     }
 }
